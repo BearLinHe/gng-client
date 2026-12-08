@@ -60,6 +60,7 @@ export type WarehouseDetail = {
   notes: string | null;
   po: string | null;
   customerNote: string | null;
+  estimatedDeliveryDate: string | null;
   appointments: WarehouseAppointment[];
   sourceChangeEvents: SourceChangeEvent[];
 };
@@ -141,7 +142,10 @@ export type EditableWarehouseAppointmentField =
   | "effectivePallets";
 export type EditableWarehouseDetailField = "actualPallets";
 export type EditableContainerTextField = "extraChargeResponsibility";
-export type EditableWarehouseDetailTextField = "customerNote" | "windowPeriod";
+export type EditableWarehouseDetailTextField =
+  | "customerNote"
+  | "windowPeriod"
+  | "estimatedDeliveryDate";
 export type PickupStatus = "pending" | "picked";
 export type WarehouseDeliveryProgressStatus = "incomplete" | "complete";
 
@@ -175,6 +179,7 @@ type DeliveryAppointmentRow = {
   isaNumber: string | null;
   deliveryTime: Date | string | null;
   palletCount: number | string | null;
+  isStandalone?: boolean;
 };
 
 type WarehouseDetailRow = {
@@ -193,6 +198,7 @@ type WarehouseDetailRow = {
   notes: string | null;
   po: string | null;
   customerNote: string | null;
+  estimatedDeliveryDate: string | null;
   appointments: WarehouseAppointmentRow[] | null;
   sourceChangeEvents?: SourceChangeEventRow[] | null;
 };
@@ -611,13 +617,42 @@ const appWarehouseDetailColumns: Record<EditableWarehouseDetailField, string> =
   };
 
 const appWarehouseDetailTextColumns: Record<
-  EditableWarehouseDetailTextField,
+  Exclude<EditableWarehouseDetailTextField, "estimatedDeliveryDate">,
   string
 > = {
   customerNote: "pwd.manual_customer_note",
   windowPeriod:
     "case when pwd.manual_window_period_override then pwd.manual_window_period else pwd.source_window_period end",
 };
+
+function warehousePointKeySql(column: string) {
+  return `lower(coalesce(nullif(btrim(${column}), ''), '未设置仓点'))`;
+}
+
+function warehouseHasLinkedAppointmentSql(detailAlias: string) {
+  return `exists (
+    select 1
+    from public.portal_warehouse_details sibling
+    join public.portal_warehouse_appointments appointment
+      on appointment.source_order_id = sibling.source_order_id
+     and appointment.source_order_detail_id = sibling.source_order_detail_id
+     and appointment.source_active = true
+    where sibling.source_order_id = ${detailAlias}.source_order_id
+      and sibling.source_active = true
+      and ${warehousePointKeySql("sibling.source_warehouse_point")}
+        = ${warehousePointKeySql(`${detailAlias}.source_warehouse_point`)}
+  )`;
+}
+
+function isStandaloneAppointmentSql(appointmentAlias: string) {
+  return `not exists (
+    select 1
+    from public.portal_warehouse_appointments linked
+    where linked.source_order_id = ${appointmentAlias}.source_order_id
+      and linked.source_appointment_id = ${appointmentAlias}.source_appointment_id
+      and linked.source_active = true
+  )`;
+}
 
 let documentTrackingSchemaPromise: Promise<void> | null = null;
 let warehouseDetailTextSchemaPromise: Promise<void> | null = null;
@@ -786,7 +821,8 @@ async function ensureWarehouseDetailTextSchema() {
     await client.query(`
       alter table public.portal_warehouse_details
         add column if not exists manual_window_period text,
-        add column if not exists manual_window_period_override boolean not null default false;
+        add column if not exists manual_window_period_override boolean not null default false,
+        add column if not exists manual_estimated_delivery_date date;
     `);
   }).catch((error) => {
     warehouseDetailTextSchemaPromise = null;
@@ -1045,6 +1081,7 @@ export async function getContainers({
   pickupStatus,
   sourceChangeEventView = "none",
   deliveryDetailsRevealRule = "always",
+  showDeliveryDate = true,
   page = 1,
   pageSize = 100,
 }: {
@@ -1059,6 +1096,7 @@ export async function getContainers({
   pickupStatus?: PickupStatus | null;
   sourceChangeEventView?: "admin" | "customer" | "none";
   deliveryDetailsRevealRule?: DeliveryDetailsRevealRule;
+  showDeliveryDate?: boolean;
   page?: number;
   pageSize?: number;
 }): Promise<ContainerQueryResult> {
@@ -1304,7 +1342,8 @@ export async function getContainers({
               'warehousePoint', ${appAppointmentColumns.warehousePoint},
               'isaNumber', ${appAppointmentColumns.isaNumber},
               'deliveryTime', ${appAppointmentColumns.deliveryTime},
-              'palletCount', ${appAppointmentColumns.palletCount}
+              'palletCount', ${appAppointmentColumns.palletCount},
+              'isStandalone', ${isStandaloneAppointmentSql("pda")}
             )
             order by
               ${appAppointmentColumns.warehousePoint} asc,
@@ -1333,6 +1372,11 @@ export async function getContainers({
               'notes', pwd.source_notes,
               'po', pwd.source_po,
               'customerNote', pwd.manual_customer_note,
+              'estimatedDeliveryDate', case
+                when pwd.manual_estimated_delivery_date is not null
+                  and not ${warehouseHasLinkedAppointmentSql("pwd")}
+                then pwd.manual_estimated_delivery_date::text
+              end,
               'appointments', coalesce(warehouse_appointments.appointments, '[]'::jsonb),
               'sourceChangeEvents', coalesce(source_change_events.change_events, '[]'::jsonb)
             )
@@ -1428,6 +1472,7 @@ export async function getContainers({
         toContainerRecord(row, {
           showAllWarehouseAppointments,
           deliveryDetailsRevealRule,
+          showDeliveryDate,
         }),
       ),
       total: Number(rows(dataCountResult)[0]?.total ?? 0),
@@ -1646,8 +1691,18 @@ export async function updateWarehouseDetailText({
   field: EditableWarehouseDetailTextField;
   value: string | null;
 }): Promise<
-  Pick<WarehouseDetail, "sourceOrderDetailId" | "customerNote" | "windowPeriod"> | null
+  (Pick<WarehouseDetail, "sourceOrderDetailId"> &
+    Partial<Pick<WarehouseDetail, EditableWarehouseDetailTextField>>) | null
 > {
+  if (field === "estimatedDeliveryDate") {
+    return updateWarehouseEstimatedDeliveryDate({
+      customerId,
+      sourceOrderId,
+      sourceOrderDetailId,
+      value,
+    });
+  }
+
   const normalizedValue = normalizeTextValue(value);
   const updateConfig =
     field === "customerNote"
@@ -1707,6 +1762,58 @@ export async function updateWarehouseDetailText({
       customerNote: field === "customerNote" ? normalizedValue : null,
       windowPeriod: field === "windowPeriod" ? normalizedValue : null,
     };
+  });
+}
+
+async function updateWarehouseEstimatedDeliveryDate({
+  customerId,
+  sourceOrderId,
+  sourceOrderDetailId,
+  value,
+}: {
+  customerId: string;
+  sourceOrderId: string;
+  sourceOrderDetailId: string;
+  value: string | null;
+}) {
+  const estimatedDeliveryDate = normalizeEditableDate(value);
+  const anchorDetailId = sourceOrderDetailId.split(",")[0]?.trim();
+  if (!anchorDetailId) return null;
+
+  await ensureWarehouseDetailTextSchema();
+
+  return withAppTransaction(async (client) => {
+    const result = await client.query(
+      `
+        update public.portal_warehouse_details pwd
+        set manual_estimated_delivery_date = $4::date,
+            updated_at = now()
+        from public.portal_warehouse_details anchor
+        join public.portal_containers pc on pc.source_order_id = anchor.source_order_id
+        where anchor.source_order_id = $1
+          and anchor.source_order_detail_id = $2
+          and pc.source_customer_id = $3
+          and pc.source_active = true
+          and anchor.source_active = true
+          and pwd.source_order_id = anchor.source_order_id
+          and pwd.source_active = true
+          and ${warehousePointKeySql("pwd.source_warehouse_point")}
+            = ${warehousePointKeySql("anchor.source_warehouse_point")}
+          and not ${warehouseHasLinkedAppointmentSql("anchor")}
+          and not exists (
+            select 1
+            from public.portal_delivery_appointments pda
+            where pda.source_order_id = anchor.source_order_id
+              and pda.source_active = true
+              and ${warehousePointKeySql(appAppointmentColumns.warehousePoint)}
+                = ${warehousePointKeySql("anchor.source_warehouse_point")}
+              and ${isStandaloneAppointmentSql("pda")}
+          )
+      `,
+      [sourceOrderId, anchorDetailId, customerId, estimatedDeliveryDate],
+    );
+
+    return result.rowCount ? { sourceOrderDetailId, estimatedDeliveryDate } : null;
   });
 }
 
@@ -2575,9 +2682,11 @@ function toContainerRecord(
   {
     showAllWarehouseAppointments = false,
     deliveryDetailsRevealRule = "always",
+    showDeliveryDate = true,
   }: {
     showAllWarehouseAppointments?: boolean;
     deliveryDetailsRevealRule?: DeliveryDetailsRevealRule;
+    showDeliveryDate?: boolean;
   } = {},
 ): ContainerRecord {
   const sourcePickupDate = formatDate(row.source_pickup_date);
@@ -2608,17 +2717,27 @@ function toContainerRecord(
     {
       showAllWarehouseAppointments,
       pickupDate: formatDate(row.pickup_date),
+      standaloneAppointmentIds: new Set(
+        (row.appointments ?? [])
+          .filter((appointment) => appointment.isStandalone)
+          .map((appointment) => appointment.sourceAppointmentId),
+      ),
     },
   );
-  const visibleWarehouseDetails = deliveryDetailsRestricted
-    ? warehouseDetails.map((detail) => ({
+  const visibleWarehouseDetails = warehouseDetails.map((detail) => {
+    if (deliveryDetailsRestricted) {
+      return {
         ...detail,
         windowPeriod: null,
         actualPallets: null,
+        estimatedDeliveryDate: null,
         appointments: [],
         sourceChangeEvents: [],
-      }))
-    : warehouseDetails;
+      };
+    }
+
+    return showDeliveryDate ? detail : { ...detail, estimatedDeliveryDate: null };
+  });
 
   return {
     sourceOrderId: row.source_order_id,
@@ -2679,6 +2798,7 @@ function toWarehouseDetail(detail: WarehouseDetailRow): WarehouseDetail {
     notes: detail.notes,
     po: detail.po,
     customerNote: detail.customerNote,
+    estimatedDeliveryDate: detail.estimatedDeliveryDate,
     appointments: (detail.appointments ?? []).map(toWarehouseAppointment),
     sourceChangeEvents: (detail.sourceChangeEvents ?? []).map(
       toSourceChangeEvent,
@@ -2756,7 +2876,12 @@ function buildWarehouseDetails(
   {
     showAllWarehouseAppointments = false,
     pickupDate = null,
-  }: { showAllWarehouseAppointments?: boolean; pickupDate?: string | null } = {},
+    standaloneAppointmentIds = new Set(),
+  }: {
+    showAllWarehouseAppointments?: boolean;
+    pickupDate?: string | null;
+    standaloneAppointmentIds?: Set<string | null>;
+  } = {},
 ): WarehouseDetail[] {
   const appointmentById = new Map(
     appointments.map((appointment) => [
@@ -2788,7 +2913,7 @@ function buildWarehouseDetails(
     const warehousePoint = isMeaningfulWarehousePoint(detail.warehousePoint)
       ? detail.warehousePoint
       : fallbackPoint || "未设置仓点";
-    const key = warehousePoint.toLowerCase();
+    const key = warehousePoint.trim().toLowerCase();
     const existing = groupedDetails.get(key);
     const normalizedDetail = {
       ...detail,
@@ -2809,7 +2934,7 @@ function buildWarehouseDetails(
       .filter((detail) =>
         detail.appointments.some((appointment) => appointment.isCustomerVisible),
       )
-      .map((detail) => detail.warehousePoint.toLowerCase()),
+      .map((detail) => detail.warehousePoint.trim().toLowerCase()),
   );
 
   for (const appointment of appointments) {
@@ -2817,10 +2942,15 @@ function buildWarehouseDetails(
     if (!isMeaningfulWarehousePoint(appointment.warehousePoint)) continue;
 
     const warehousePoint = appointment.warehousePoint;
-    const key = warehousePoint.toLowerCase();
+    const key = warehousePoint.trim().toLowerCase();
+    const existing = groupedDetails.get(key);
+    // A standalone source appointment can replace an estimate without a detail link.
+    const replacesEstimate =
+      existing?.estimatedDeliveryDate &&
+      standaloneAppointmentIds.has(appointment.sourceAppointmentId);
     if (
       !showAllWarehouseAppointments &&
-      (selectedWarehousePoints.has(key) || groupedDetails.has(key))
+      (selectedWarehousePoints.has(key) || (existing && !replacesEstimate))
     ) {
       continue;
     }
@@ -2828,8 +2958,6 @@ function buildWarehouseDetails(
     const warehouseAppointment = legacyAppointmentToWarehouseAppointment(
       appointment,
     );
-    const existing = groupedDetails.get(key);
-
     if (!existing) {
       groupedDetails.set(key, {
         sourceOrderDetailId: `legacy:${appointment.sourceAppointmentId}`,
@@ -2847,6 +2975,7 @@ function buildWarehouseDetails(
         notes: null,
         po: null,
         customerNote: null,
+        estimatedDeliveryDate: null,
         sourceChangeEvents: [],
         appointments: [
           attachAppointmentDocuments(
@@ -2884,6 +3013,9 @@ function buildWarehouseDetails(
 
     return {
       ...detail,
+      estimatedDeliveryDate: sortedAppointments.length
+        ? null
+        : detail.estimatedDeliveryDate,
       windowPeriod:
         normalizeOptionalText(detail.windowPeriod) ??
         getDefaultWindowPeriod(sortedAppointments, pickupDate),
@@ -2953,6 +3085,8 @@ function mergeWarehouseDetails(
     notes: mergeText(current.notes, next.notes),
     po: mergeText(current.po, next.po),
     customerNote: mergeText(current.customerNote, next.customerNote),
+    estimatedDeliveryDate:
+      current.estimatedDeliveryDate ?? next.estimatedDeliveryDate,
     sourceChangeEvents: [
       ...current.sourceChangeEvents,
       ...next.sourceChangeEvents,

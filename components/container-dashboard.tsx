@@ -7,6 +7,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   CalendarDays,
+  Check,
   ChevronRight,
   Copy,
   Eye,
@@ -24,6 +25,7 @@ import {
   Upload,
   UserRound,
   UsersRound,
+  X,
 } from "lucide-react";
 import {
   flexRender,
@@ -131,7 +133,10 @@ type EditableWarehouseAppointmentField =
   | "effectivePallets";
 type EditableWarehouseDetailField = "actualPallets";
 type EditableContainerTextField = "extraChargeResponsibility";
-type EditableWarehouseDetailTextField = "customerNote" | "windowPeriod";
+type EditableWarehouseDetailTextField =
+  | "customerNote"
+  | "windowPeriod"
+  | "estimatedDeliveryDate";
 type AppointmentDocumentType = "pod" | "bol";
 type PickupStatus = "all" | "pending" | "picked";
 type WarehouseDeliveryProgressFilter = "all" | "incomplete" | "complete";
@@ -160,6 +165,7 @@ type WarehouseDetail = {
   notes: string | null;
   po: string | null;
   customerNote: string | null;
+  estimatedDeliveryDate: string | null;
   appointments: WarehouseAppointment[];
   sourceChangeEvents: SourceChangeEvent[];
 };
@@ -2120,10 +2126,10 @@ export default function ContainerDashboard() {
       warehouseDetail.sourceOrderDetailId,
       field,
     );
-    if (!isAdmin || savingTextCellKeysRef.current.has(key)) return;
+    if (!isAdmin || savingTextCellKeysRef.current.has(key)) return false;
 
     const nextValue = normalizeTextDraft(value);
-    if (nextValue === (warehouseDetail[field] ?? null)) return;
+    if (nextValue === (warehouseDetail[field] ?? null)) return true;
 
     markTextCellSaving(key);
     setTextCellErrors((current) => {
@@ -2140,7 +2146,7 @@ export default function ContainerDashboard() {
         nextValue,
       );
       clearTextCellSaving(key);
-      return;
+      return true;
     }
 
     try {
@@ -2156,10 +2162,8 @@ export default function ContainerDashboard() {
         }),
       });
       const payload = (await response.json()) as {
-        warehouseDetailText?: Pick<
-          WarehouseDetail,
-          "sourceOrderDetailId" | "customerNote" | "windowPeriod"
-        >;
+        warehouseDetailText?: Pick<WarehouseDetail, "sourceOrderDetailId"> &
+          Partial<Pick<WarehouseDetail, EditableWarehouseDetailTextField>>;
         error?: string;
       };
 
@@ -2173,11 +2177,13 @@ export default function ContainerDashboard() {
         field,
         payload.warehouseDetailText[field] ?? null,
       );
+      return true;
     } catch (saveError) {
       setTextCellErrors((current) => ({
         ...current,
         [key]: saveError instanceof Error ? saveError.message : "保存失败",
       }));
+      return false;
     } finally {
       clearTextCellSaving(key);
     }
@@ -4127,6 +4133,12 @@ export default function ContainerDashboard() {
                                     );
                                     const isDetailExpanded =
                                       expandedWarehouseDetails.has(detailKey);
+                                    const estimatedDeliveryDateKey =
+                                      getWarehouseDetailTextKey(
+                                        container.rowId,
+                                        detail.sourceOrderDetailId,
+                                        "estimatedDeliveryDate",
+                                      );
                                     const noteDisplayValue =
                                       getWarehouseDetailNoteDisplayValue(detail);
                                     const sourceChangeCount =
@@ -4901,7 +4913,38 @@ export default function ContainerDashboard() {
                                               </div>
                                             ) : (
                                               <div className="noAppointments">
-                                                该仓点暂无送仓预约
+                                                {isAdmin ? (
+                                                  <div className="estimatedDeliveryDateEditor">
+                                                    <span>该仓点暂无送仓预约</span>
+                                                    <EstimatedDeliveryDateEditor
+                                                      error={
+                                                        textCellErrors[estimatedDeliveryDateKey]
+                                                      }
+                                                      isSaving={savingTextCells.has(
+                                                        estimatedDeliveryDateKey,
+                                                      )}
+                                                      value={detail.estimatedDeliveryDate}
+                                                      onSave={(value) =>
+                                                        commitWarehouseDetailText(
+                                                          container,
+                                                          detail,
+                                                          "estimatedDeliveryDate",
+                                                          value,
+                                                        )
+                                                      }
+                                                    />
+                                                  </div>
+                                                ) : detail.estimatedDeliveryDate &&
+                                                  appointmentColumnSettings.showDeliveryDate ? (
+                                                  <div className="estimatedDeliveryDateEditor">
+                                                    <span>预计送仓日</span>
+                                                    <DateValue
+                                                      value={detail.estimatedDeliveryDate}
+                                                    />
+                                                  </div>
+                                                ) : (
+                                                  "该仓点暂无送仓预约"
+                                                )}
                                               </div>
                                             )}
                                           </div>
@@ -5617,6 +5660,87 @@ function RestrictedCell({ label }: { label: string | null }) {
       <LockKeyhole size={13} aria-hidden="true" />
       <span>{displayLabel}</span>
     </span>
+  );
+}
+
+function EstimatedDeliveryDateEditor({
+  error,
+  isSaving,
+  onSave,
+  value,
+}: {
+  error?: string;
+  isSaving: boolean;
+  onSave: (value: string) => Promise<boolean>;
+  value: string | null;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+
+  if (draft === null) {
+    return (
+      <button
+        type="button"
+        className="iconButton"
+        onClick={() => setDraft(value ?? "")}
+      >
+        <CalendarDays size={14} aria-hidden="true" />
+        {value ? `预计送仓日 ${value}` : "填写预计送仓日"}
+      </button>
+    );
+  }
+
+  async function saveDate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (draft !== null && (await onSave(draft))) setDraft(null);
+  }
+
+  return (
+    <form className="estimatedDeliveryDateEditor" onSubmit={saveDate}>
+      <input
+        aria-label="预计送仓日"
+        aria-invalid={Boolean(error)}
+        type="date"
+        value={draft}
+        onChange={(event) => setDraft(event.currentTarget.value)}
+        disabled={isSaving}
+      />
+      <button
+        type="submit"
+        className="iconButton"
+        aria-label="保存预计送仓日"
+        title="保存预计送仓日"
+        disabled={isSaving || draft === (value ?? "")}
+      >
+        {isSaving ? (
+          <LoaderCircle size={14} className="cellSpinner" aria-hidden="true" />
+        ) : (
+          <Check size={14} aria-hidden="true" />
+        )}
+      </button>
+      <button
+        type="button"
+        className="iconButton"
+        aria-label="清空预计送仓日"
+        title="清空预计送仓日"
+        disabled={isSaving || !draft}
+        onClick={() => setDraft("")}
+      >
+        <Trash2 size={14} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="iconButton"
+        aria-label="取消编辑预计送仓日"
+        title="取消编辑预计送仓日"
+        disabled={isSaving}
+        onClick={() => setDraft(null)}
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+      {error ? (
+        <span className="estimatedDeliveryDateError" role="alert">{error}</span>
+      ) : null}
+    </form>
   );
 }
 
@@ -7120,6 +7244,7 @@ function createMockWarehouseDetail(
       estimatedPallets % 4 === 0
         ? "窗口期较紧，请客户提前准备收货信息。"
         : null,
+    estimatedDeliveryDate: null,
     sourceChangeEvents: [],
     appointments: appointments.map((appointment) => ({
       ...appointment,

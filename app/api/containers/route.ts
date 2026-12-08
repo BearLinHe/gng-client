@@ -61,6 +61,7 @@ export async function GET(request: NextRequest) {
         customer.role === "admin"
           ? "always"
           : settings?.deliveryDetailsRevealRule ?? "actual_pallets",
+      showDeliveryDate: settings?.showDeliveryDate ?? true,
       operationMode,
       search,
       dateField,
@@ -135,6 +136,13 @@ export async function PATCH(request: NextRequest) {
       });
 
       if (!updated) {
+        if (payload.field === "estimatedDeliveryDate") {
+          return NextResponse.json(
+            { error: "仓点已有正式预约或已不可编辑，请刷新后查看" },
+            { status: 409 },
+          );
+        }
+
         return NextResponse.json(
           { error: "未找到可更新的仓点备注" },
           { status: 404 },
@@ -476,7 +484,11 @@ function isEditableWarehouseDetailField(
 function isEditableWarehouseDetailTextField(
   value: unknown,
 ): value is EditableWarehouseDetailTextField {
-  return value === "customerNote" || value === "windowPeriod";
+  return (
+    value === "customerNote" ||
+    value === "windowPeriod" ||
+    value === "estimatedDeliveryDate"
+  );
 }
 
 function isEditableContainerTextField(
