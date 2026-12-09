@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { readCustomerSession } from "@/lib/auth";
-import { getCustomerVisibilitySettings } from "@/lib/customer-settings";
+import { defaultCustomerVisibilitySettings, getCustomerVisibilitySettings } from "@/lib/customer-settings";
 import {
+  createWarehouseAppointment,
   updateAppointmentDetail,
   updateContainerDate,
   updateContainerText,
@@ -47,7 +48,7 @@ export async function GET(request: NextRequest) {
     const settings =
       customer.role === "admin"
         ? null
-        : await getCustomerVisibilitySettings(customer.id);
+          : (await getCustomerVisibilitySettings(customer.id)) ?? defaultCustomerVisibilitySettings;
     const result = await getContainers({
       customerId: customer.id,
       showAllWarehouseAppointments: customer.role === "admin",
@@ -61,7 +62,7 @@ export async function GET(request: NextRequest) {
         customer.role === "admin"
           ? "always"
           : settings?.deliveryDetailsRevealRule ?? "actual_pallets",
-      showDeliveryDate: settings?.showDeliveryDate ?? true,
+      visibilitySettings: settings,
       operationMode,
       search,
       dateField,
@@ -107,6 +108,20 @@ export async function PATCH(request: NextRequest) {
   }
 
   try {
+    if (payload.kind === "createWarehouseAppointment") {
+      const warehouseAppointment = await createWarehouseAppointment({
+        ...payload,
+        customerId: customer.id,
+      });
+      if (!warehouseAppointment) {
+        return NextResponse.json(
+          { error: "仓点已有预约或不可编辑，请刷新后查看" },
+          { status: 409 },
+        );
+      }
+      return NextResponse.json({ warehouseAppointment }, { status: 201 });
+    }
+
     if (payload.kind === "warehouseDetail") {
       const updated = await updateWarehouseDetail({
         customerId: customer.id,
@@ -136,13 +151,6 @@ export async function PATCH(request: NextRequest) {
       });
 
       if (!updated) {
-        if (payload.field === "estimatedDeliveryDate") {
-          return NextResponse.json(
-            { error: "仓点已有正式预约或已不可编辑，请刷新后查看" },
-            { status: 409 },
-          );
-        }
-
         return NextResponse.json(
           { error: "未找到可更新的仓点备注" },
           { status: 404 },
@@ -282,6 +290,14 @@ function parsePatchPayload(
   value: unknown,
 ):
   | {
+      kind: "createWarehouseAppointment";
+      sourceOrderId: string;
+      sourceOrderDetailId: string;
+      appointmentNumber: string | null;
+      deliveryDate: string;
+      effectivePallets: string | null;
+    }
+  | {
       kind: "date";
       sourceOrderId: string;
       field: EditableContainerDateField;
@@ -341,6 +357,9 @@ function parsePatchPayload(
     isCustomerVisible?: unknown;
     field?: unknown;
     value?: unknown;
+    appointmentNumber?: unknown;
+    deliveryDate?: unknown;
+    effectivePallets?: unknown;
   };
 
   if (typeof body.sourceOrderId !== "string" || !body.sourceOrderId.trim()) {
@@ -356,6 +375,23 @@ function parsePatchPayload(
   }
 
   const parsedValue = typeof body.value === "string" ? body.value : null;
+
+  if (body.kind === "createWarehouseAppointment") {
+    if (
+      typeof body.sourceOrderDetailId !== "string" || !body.sourceOrderDetailId.trim() ||
+      typeof body.deliveryDate !== "string" || !body.deliveryDate.trim() ||
+      (body.appointmentNumber != null && (typeof body.appointmentNumber !== "string" || body.appointmentNumber.length > 200)) ||
+      (body.effectivePallets != null && typeof body.effectivePallets !== "string")
+    ) return null;
+    return {
+      kind: body.kind,
+      sourceOrderId: body.sourceOrderId.trim(),
+      sourceOrderDetailId: body.sourceOrderDetailId.trim(),
+      appointmentNumber: body.appointmentNumber ?? null,
+      deliveryDate: body.deliveryDate,
+      effectivePallets: body.effectivePallets ?? null,
+    };
+  }
 
   if (body.kind === "warehouseDetail") {
     if (
@@ -486,8 +522,7 @@ function isEditableWarehouseDetailTextField(
 ): value is EditableWarehouseDetailTextField {
   return (
     value === "customerNote" ||
-    value === "windowPeriod" ||
-    value === "estimatedDeliveryDate"
+    value === "windowPeriod"
   );
 }
 

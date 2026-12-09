@@ -38,9 +38,13 @@ export async function GET(request: NextRequest) {
       customer.role === "admin"
         ? null
         : await getCustomerVisibilitySettings(customer.id);
+    if (customer.role !== "admin" && !(payload.documentType === "pod" ? settings?.showPod : settings?.showBol)) {
+      return NextResponse.json({ error: "文件不可见" }, { status: 403 });
+    }
     const document = await getWarehouseAppointmentDocument({
       customerId: customer.id,
       documentId,
+      onlyCustomerVisible: customer.role !== "admin",
       deliveryDetailsRevealRule:
         customer.role === "admin"
           ? "always"
